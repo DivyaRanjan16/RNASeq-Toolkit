@@ -1,7 +1,5 @@
 """
-RNASeq-Toolkit Validation module.
-
-This module contains sub-modules to validate RNA-seq data input types.
+Validation module for RNA-seq data.
 """
 
 from .counts import CountMatrixValidator

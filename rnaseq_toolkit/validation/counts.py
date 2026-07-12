@@ -1,56 +1,56 @@
 """
-Validation of RNA-seq raw count matrices.
-
-This module provides the CountMatrixValidator class to perform sanity checks on
-the input count DataFrame, ensuring all requirements for downstream RNA-seq
-analyses (like DESeq2 or edgeR) are met.
+Validation module for RNA-seq raw count matrices.
 """
 
-import pandas as pd
 import numpy as np
-import pandas.api.types as ptypes
+import pandas as pd
 
 from .report import ValidationReport
-
-# Validation Configuration Constants
-MAX_EXAMPLES = 10
-MIN_GENES = 1000
-MIN_SAMPLES = 2
 
 
 class CountMatrixValidator:
     """
     Validator for RNA-seq raw count matrices.
 
-    Parameters
-    ----------
-    df : pandas.DataFrame
-        The RNA-seq raw count matrix to validate.
+    This class performs quality control and validation on raw expression count
+    matrices (in the form of pandas DataFrames) before downstream analysis.
+    It checks for integrity issues such as empty matrices, missing/duplicate
+    gene and sample IDs, missing expression values, non-numeric or negative
+    counts, and decimal numbers where integers are expected.
 
     Attributes
     ----------
-    df : pandas.DataFrame
-        The count matrix under validation.
+    df : pd.DataFrame
+        The count matrix to validate. Rows must represent genes and columns
+        must represent samples.
     report : ValidationReport
-        The report compiling all validation errors and warnings.
+        The report accumulating any validation errors and warnings.
+    MIN_GENES : int
+        Minimum suggested number of genes (rows). Default is 100.
+    MIN_SAMPLES : int
+        Minimum suggested number of samples (columns). Default is 2.
     """
+
+    MIN_GENES: int = 100
+    MIN_SAMPLES: int = 2
 
     def __init__(self, df: pd.DataFrame) -> None:
         """
-        Initialize the validator with a count matrix DataFrame.
+        Initialize the count matrix validator.
 
         Parameters
         ----------
-        df : pandas.DataFrame
-            The raw count matrix to validate.
+        df : pd.DataFrame
+            The count matrix to validate.
 
         Raises
         ------
         TypeError
-            If the input df is not a pandas DataFrame.
+            If input is not a pandas DataFrame.
         """
         if not isinstance(df, pd.DataFrame):
-            raise TypeError(f"Input must be a pandas DataFrame, got {type(df).__name__}")
+            raise TypeError("Input must be a pandas.DataFrame")
+
         self.df: pd.DataFrame = df
         self.report: ValidationReport = ValidationReport()
 
@@ -58,15 +58,15 @@ class CountMatrixValidator:
         """
         Orchestrate and run all validation checks on the count matrix.
 
+        This method runs all individual validation rules in sequence, collecting
+        all errors and warnings without stopping at the first failure.
+
         Returns
         -------
         ValidationReport
             The validation report containing all collected errors and warnings.
         """
         self.check_empty_dataframe()
-        if self.report.has_errors():
-            return self.report
-
         self.check_missing_gene_ids()
         self.check_duplicate_gene_ids()
         self.check_duplicate_sample_names()
@@ -74,338 +74,238 @@ class CountMatrixValidator:
         self.check_numeric_values()
         self.check_negative_counts()
         self.check_integer_counts()
-        self.check_matrix_dimensions()
-
+        self.check_dimensions()
         return self.report
-
-    # --- Helper Methods ---
-
-    def _is_empty(self) -> bool:
-        """
-        Check if the DataFrame is empty.
-
-        Returns
-        -------
-        bool
-            True if the DataFrame contains no data, False otherwise.
-        """
-        return self.df.empty
-
-    def _to_numeric(self, series: pd.Series) -> pd.Series:
-        """
-        Safely convert a Series to numeric type, coercing errors to NaN.
-
-        Parameters
-        ----------
-        series : pandas.Series
-            The series to convert.
-
-        Returns
-        -------
-        pandas.Series
-            The coerced numeric series.
-        """
-        return pd.to_numeric(series, errors="coerce")
-
-    def _format_examples(self, examples: list, bullet: bool = False) -> str:
-        """
-        Format a list of examples into a clean string representation.
-
-        Parameters
-        ----------
-        examples : list
-            A list of items to format as examples.
-        bullet : bool, default False
-            Whether to prefix each example with a bullet point '- '.
-
-        Returns
-        -------
-        str
-            A formatted string of examples.
-        """
-        prefix = "- " if bullet else ""
-        return "\n".join(f"{prefix}{ex}" for ex in examples)
-
-    def _add_error(self, message: str) -> None:
-        """
-        Add an error message to the validation report.
-
-        Parameters
-        ----------
-        message : str
-            The error message describing the detected issue.
-        """
-        self.report.add_error(message)
-
-    def _add_warning(self, message: str) -> None:
-        """
-        Add a warning message to the validation report.
-
-        Parameters
-        ----------
-        message : str
-            The warning message describing the detected issue.
-        """
-        self.report.add_warning(message)
-
-    # --- Validation Methods ---
 
     def check_empty_dataframe(self) -> None:
         """
-        Check if the input DataFrame is empty.
+        Check if the DataFrame is empty (zero rows or zero columns).
 
-        Checks if the DataFrame has zero rows or zero columns,
-        and adds an error message to the validation report if empty.
+        Adds a critical error to the report if the matrix is empty.
         """
-        if self.df.shape[0] == 0 and self.df.shape[1] == 0:
-            self._add_error("Empty DataFrame detected. The count matrix contains no rows or columns.")
-        elif self.df.shape[0] == 0:
-            self._add_error("Empty DataFrame detected. The count matrix has zero rows.")
-        elif self.df.shape[1] == 0:
-            self._add_error("Empty DataFrame detected. The count matrix has zero columns.")
+        if self.df.empty or self.df.shape[0] == 0 or self.df.shape[1] == 0:
+            self.report.add_error(
+                "The count matrix is empty. It must contain at least one row and one column."
+            )
 
     def check_missing_gene_ids(self) -> None:
         """
         Check for missing, empty, or whitespace-only gene identifiers.
 
-        Inspects the DataFrame index for NaN values, empty strings,
-        or whitespace-only string values. Adds an error message to the
-        validation report if any are detected.
+        Adds a critical error to the report listing the number of missing
+        gene IDs and examples of row positions where they occur.
         """
-        if self._is_empty():
-            return
+        nan_indices = np.where(self.df.index.isna())[0]
 
-        nan_mask = pd.isna(self.df.index)
-        empty_str_mask = np.array([
-            isinstance(val, str) and val.strip() == ""
-            for val in self.df.index
-        ])
-        missing_mask = nan_mask | empty_str_mask
+        empty_indices = []
+        for i, val in enumerate(self.df.index):
+            if pd.isna(val):
+                continue
+            if isinstance(val, str):
+                if not val.strip():
+                    empty_indices.append(i)
+            elif val == "":
+                empty_indices.append(i)
 
-        if missing_mask.any():
-            num_missing = missing_mask.sum()
-            row_positions = np.where(missing_mask)[0] + 1
-            examples = row_positions[:MAX_EXAMPLES].tolist()
+        all_missing_indices = sorted(list(nan_indices) + empty_indices)
 
-            msg = (
-                f"Missing gene identifiers detected.\n"
-                f"Number of missing gene IDs: {num_missing}\n"
-                f"Row positions of missing gene IDs: {examples}"
+        if all_missing_indices:
+            total_missing = len(all_missing_indices)
+            examples = [f"Row {idx + 1}" for idx in all_missing_indices[:5]]
+            examples_str = "\n".join(examples)
+            self.report.add_error(
+                f"Missing or invalid gene identifiers detected.\n"
+                f"Number of invalid gene IDs (NaN, empty, or whitespace-only): {total_missing}\n"
+                f"Examples (1-based row numbers):\n{examples_str}"
             )
-            self._add_error(msg)
 
     def check_duplicate_gene_ids(self) -> None:
         """
-        Check for duplicate gene identifiers in the matrix index.
+        Check for duplicate gene identifiers (index values).
 
-        Identifies duplicate index entries and reports the total count of
-        duplicated genes along with up to MAX_EXAMPLES duplicates.
+        Adds a critical error to the report listing the total number of
+        duplicated gene IDs and examples of the duplicates.
         """
-        if self._is_empty():
+        if self.df.index.empty:
             return
 
+        # Find duplicates (unique duplicate values)
         duplicated_mask = self.df.index.duplicated(keep="first")
-        if duplicated_mask.any():
-            duplicate_ids = self.df.index[duplicated_mask].unique()
-            num_duplicates = len(duplicate_ids)
+        duplicated_ids = self.df.index[duplicated_mask]
 
-            examples = [str(x) for x in duplicate_ids[:MAX_EXAMPLES]]
-            examples_str = self._format_examples(examples)
-
-            msg = (
-                f"Duplicate gene identifiers detected.\n\n"
-                f"Number of duplicated genes: {num_duplicates}\n\n"
+        if not duplicated_ids.empty:
+            unique_duplicates = pd.Series(duplicated_ids).unique()
+            total_duplicates = len(unique_duplicates)
+            examples = [str(val) for val in unique_duplicates[:10]]
+            examples_str = "\n".join(examples)
+            self.report.add_error(
+                f"Duplicate gene identifiers detected.\n"
+                f"Number of duplicated genes: {total_duplicates}\n"
                 f"Examples:\n{examples_str}"
             )
-            self._add_error(msg)
 
     def check_duplicate_sample_names(self) -> None:
         """
-        Check for duplicate sample names in column headers.
+        Check for duplicate sample names (column names).
 
-        Identifies duplicate column names and reports the count and up to
-        MAX_EXAMPLES of duplicated names.
+        Adds a critical error to the report listing the duplicated sample names.
         """
-        if self._is_empty():
+        if self.df.columns.empty:
             return
 
-        columns = pd.Series(self.df.columns)
-        duplicated_mask = columns.duplicated(keep="first")
-        if duplicated_mask.any():
-            duplicate_names = columns[duplicated_mask].unique()
-            num_duplicates = len(duplicate_names)
+        cols = pd.Series(self.df.columns)
+        duplicated_cols = cols[cols.duplicated(keep="first")]
 
-            examples = [str(x) for x in duplicate_names[:MAX_EXAMPLES]]
-            examples_str = self._format_examples(examples)
-
-            msg = (
-                f"Duplicate sample names detected in columns.\n\n"
-                f"Number of duplicated sample names: {num_duplicates}\n\n"
+        if not duplicated_cols.empty:
+            unique_duplicated_cols = duplicated_cols.unique()
+            examples = [str(col) for col in unique_duplicated_cols[:10]]
+            examples_str = "\n".join(examples)
+            self.report.add_error(
+                f"Duplicate sample names (column names) detected.\n"
+                f"Number of duplicated samples: {len(unique_duplicated_cols)}\n"
                 f"Examples:\n{examples_str}"
             )
-            self._add_error(msg)
 
     def check_missing_values(self) -> None:
         """
-        Check for any missing cells (NaN or None) in expression counts.
+        Check for missing cells (NaN/None) in expression counts.
 
-        Identifies the total count of missing cells and lists the affected
-        columns along with their respective missing value counts.
+        Adds a critical error to the report listing the total number of missing
+        values and the columns in which they are located.
         """
-        if self._is_empty():
-            return
-
         missing_counts = self.df.isna().sum()
         total_missing = missing_counts.sum()
 
         if total_missing > 0:
-            lines = [
-                "Missing values detected in the count matrix.",
-                f"Total number of missing cells: {total_missing}",
-                "",
-                "Affected columns and missing value counts:"
-            ]
-            for col_name, count in missing_counts.items():
-                if count > 0:
-                    lines.append(f"- {col_name}: {count}")
-
-            self._add_error("\n".join(lines))
+            cols_with_missing = missing_counts[missing_counts > 0]
+            examples = []
+            for col, count in cols_with_missing.items():
+                examples.append(f"Column '{col}': {count} missing value(s)")
+            examples_str = "\n".join(examples[:10])
+            self.report.add_error(
+                f"Missing values (NaN/None) detected in count matrix.\n"
+                f"Total missing values: {total_missing}\n"
+                f"Affected columns:\n{examples_str}"
+            )
 
     def check_numeric_values(self) -> None:
         """
-        Check that all expression values in the matrix are numeric.
+        Check that all expression values in the count matrix are numeric.
 
-        Inspects column data types and individual cells to ensure no
-        non-numeric values (e.g., text, strings, boolean values) exist.
-        Excludes missing values from this check.
+        Reject non-numeric values (such as strings or text). Adds a critical
+        error to the report listing the affected columns and examples.
         """
-        if self._is_empty():
-            return
+        non_numeric_details = {}
 
-        non_numeric_cols = []  # List of tuples: (col_idx, col_name)
-        examples_by_col = {}   # col_idx -> list of examples
-
-        for col_idx, (col_name, series) in enumerate(self.df.items()):
-            if ptypes.is_numeric_dtype(series) and not ptypes.is_bool_dtype(series):
+        for col_name, series in self.df.items():
+            # Check for boolean dtype explicitly
+            if pd.api.types.is_bool_dtype(series.dtype):
+                non_numeric_details[col_name] = ["True", "False"]
                 continue
 
-            is_num = series.apply(
-                lambda x: isinstance(x, (int, float, np.integer, np.floating))
-                and not isinstance(x, bool)
+            # If not a standard numeric dtype, check for parseability
+            if not (pd.api.types.is_numeric_dtype(series.dtype) and not pd.api.types.is_bool_dtype(series.dtype)):
+                original_nan = series.isna()
+                coerced = pd.to_numeric(series, errors="coerce")
+                non_numeric_mask = coerced.isna() & ~original_nan
+
+                if non_numeric_mask.any():
+                    non_numeric_vals = series[non_numeric_mask].unique()
+                    examples = [str(val) for val in non_numeric_vals]
+                    non_numeric_details[col_name] = examples
+
+        if non_numeric_details:
+            examples_list = []
+            for col, vals in non_numeric_details.items():
+                vals_str = ", ".join(f"'{v}'" for v in vals[:5])
+                examples_list.append(f"Column '{col}': found non-numeric values like {vals_str}")
+            examples_str = "\n".join(examples_list)
+            self.report.add_error(
+                f"Non-numeric values detected in expression counts.\n"
+                f"Affected columns: {list(non_numeric_details.keys())}\n"
+                f"Examples:\n{examples_str}"
             )
-            is_missing = series.isna()
-            non_numeric_mask = ~is_num & ~is_missing
-
-            if non_numeric_mask.any():
-                non_numeric_cols.append((col_idx, col_name))
-                examples_by_col[col_idx] = series[non_numeric_mask].unique()[:MAX_EXAMPLES]
-            elif ptypes.is_bool_dtype(series):
-                non_numeric_cols.append((col_idx, col_name))
-                examples_by_col[col_idx] = [True, False]
-
-        if non_numeric_cols:
-            lines = [
-                "Non-numeric values detected in the expression counts.",
-                f"Affected columns: {', '.join(str(c[1]) for c in non_numeric_cols)}",
-                "",
-                "Examples of non-numeric values:"
-            ]
-            for col_idx, col_name in non_numeric_cols:
-                examples_str = ", ".join(repr(x) for x in examples_by_col[col_idx])
-                lines.append(f"- Column '{col_name}' (index {col_idx}): {examples_str}")
-
-            self._add_error("\n".join(lines))
 
     def check_negative_counts(self) -> None:
         """
-        Check for negative expression values (counts less than 0).
+        Check for negative count values in the matrix.
 
-        Finds any counts below 0 and reports the total count and examples
-        containing their row (gene) and column (sample) coordinates.
+        Adds a critical error to the report listing the total number of negative
+        values and examples with their gene IDs and sample columns.
         """
-        if self._is_empty():
-            return
-
-        negative_examples = []
         total_negatives = 0
+        negative_examples = []
 
-        for col_idx, (col_name, series) in enumerate(self.df.items()):
-            numeric_series = self._to_numeric(series)
-            neg_mask = (numeric_series < 0) & numeric_series.notna()
-            neg_count = neg_mask.sum()
-
-            if neg_count > 0:
-                total_negatives += neg_count
-                row_indices = np.where(neg_mask)[0]
-                for r_idx in row_indices:
-                    gene_id = self.df.index[r_idx]
-                    val = series.iloc[r_idx]
-                    negative_examples.append(f"Row (GeneID): '{gene_id}', Column (Sample): '{col_name}', Value: {val}")
+        for col_name, series in self.df.items():
+            numeric_col = pd.to_numeric(series, errors="coerce")
+            neg_mask = numeric_col < 0
+            if neg_mask.any():
+                neg_values = series[neg_mask]
+                total_negatives += len(neg_values)
+                for gene_id, val in neg_values.items():
+                    if len(negative_examples) < 10:
+                        negative_examples.append(f"Gene '{gene_id}' in Column '{col_name}': {val}")
 
         if total_negatives > 0:
-            examples = negative_examples[:MAX_EXAMPLES]
-            examples_str = self._format_examples(examples, bullet=True)
-            msg = (
-                f"Negative count values detected.\n\n"
-                f"Total number of negative cells: {total_negatives}\n\n"
+            examples_str = "\n".join(negative_examples)
+            self.report.add_error(
+                f"Negative counts detected in matrix.\n"
+                f"Number of negative count values: {total_negatives}\n"
                 f"Examples:\n{examples_str}"
             )
-            self._add_error(msg)
 
     def check_integer_counts(self) -> None:
         """
-        Check that all expression values are integers.
+        Check if count values are integers (raw counts).
 
-        Ensures that every numeric count is a whole number (no fractional part),
-        which is required for downstream tools like DESeq2 and edgeR.
+        Reject decimal counts (e.g. 1.4, 3.8) since downstream tools like
+        DESeq2 and edgeR require raw counts. Adds a critical error to the report
+        if any decimal values are found.
         """
-        if self._is_empty():
-            return
+        total_decimals = 0
+        decimal_examples = []
 
-        non_integer_examples = []
-        total_non_integers = 0
+        for col_name, series in self.df.items():
+            numeric_col = pd.to_numeric(series, errors="coerce")
+            numeric_col = numeric_col.dropna()
 
-        for col_idx, (col_name, series) in enumerate(self.df.items()):
-            numeric_series = self._to_numeric(series)
-            non_int_mask = (numeric_series % 1 != 0) & numeric_series.notna()
-            non_int_count = non_int_mask.sum()
+            # Find values where value differs from its rounded integer equivalent
+            decimal_mask = np.abs(numeric_col - np.round(numeric_col)) > 1e-9
+            if decimal_mask.any():
+                decimal_values = series[decimal_mask]
+                total_decimals += len(decimal_values)
+                for gene_id, val in decimal_values.items():
+                    if len(decimal_examples) < 10:
+                        decimal_examples.append(f"Gene '{gene_id}' in Column '{col_name}': {val}")
 
-            if non_int_count > 0:
-                total_non_integers += non_int_count
-                row_indices = np.where(non_int_mask)[0]
-                for r_idx in row_indices:
-                    gene_id = self.df.index[r_idx]
-                    val = series.iloc[r_idx]
-                    non_integer_examples.append(f"Row (GeneID): '{gene_id}', Column (Sample): '{col_name}', Value: {val}")
-
-        if total_non_integers > 0:
-            examples = non_integer_examples[:MAX_EXAMPLES]
-            examples_str = self._format_examples(examples, bullet=True)
-            msg = (
-                f"Non-integer count values detected. DESeq2 and edgeR require raw integer counts.\n\n"
-                f"Total number of non-integer cells: {total_non_integers}\n\n"
+        if total_decimals > 0:
+            examples_str = "\n".join(decimal_examples)
+            self.report.add_error(
+                f"Decimal (non-integer) counts detected in matrix.\n"
+                f"Number of non-integer values: {total_decimals}\n"
+                f"Reason: DESeq2 and edgeR require raw integer counts for analysis.\n"
                 f"Examples:\n{examples_str}"
             )
-            self._add_error(msg)
 
-    def check_matrix_dimensions(self) -> None:
+    def check_dimensions(self) -> None:
         """
-        Check that the count matrix has minimum recommended dimensions.
+        Check if matrix dimensions meet minimum guidelines.
 
-        Checks if the number of genes is at least MIN_GENES, and the number of
-        samples is at least MIN_SAMPLES. Adds warning messages if either
-        threshold is not met.
+        Adds a warning to the report if the number of genes is below MIN_GENES
+        or if the number of samples is below MIN_SAMPLES.
         """
         num_genes = self.df.shape[0]
-        num_samples = self.df.shape[1]
-
-        if num_genes < MIN_GENES:
-            self._add_warning(
-                f"Too few genes detected. The count matrix contains {num_genes} genes, "
-                f"but a minimum of {MIN_GENES} is recommended."
+        if num_genes < self.MIN_GENES:
+            self.report.add_warning(
+                f"Fewer than {self.MIN_GENES} genes detected. "
+                f"The matrix contains {num_genes} gene(s). "
+                "Downstream analysis might not have sufficient statistical power."
             )
-        if num_samples < MIN_SAMPLES:
-            self._add_warning(
-                f"Too few samples detected. The count matrix contains {num_samples} samples, "
-                f"but a minimum of {MIN_SAMPLES} is recommended."
+
+        num_samples = self.df.shape[1]
+        if num_samples < self.MIN_SAMPLES:
+            self.report.add_warning(
+                f"Fewer than {self.MIN_SAMPLES} samples detected. "
+                f"The matrix contains {num_samples} sample(s). "
+                "At least 2 samples are required for any comparative analysis."
             )
